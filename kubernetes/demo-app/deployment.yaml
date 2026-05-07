@@ -1,0 +1,165 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault-demo-app
+  namespace: app
+  labels:
+    app: vault-demo-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vault-demo-app
+  template:
+    metadata:
+      labels:
+        app: vault-demo-app
+      annotations:
+        # ── Vault Agent Injector annotations ────────────────────────────────
+        # The injector sidecar authenticates to Vault, fetches dynamic DB
+        # credentials, and writes them to /vault/secrets/ — the app reads
+        # the file directly. No secrets ever land in env vars or K8s Secrets.
+
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "app"
+        vault.hashicorp.com/agent-inject-status: "update"
+
+        # Inject dynamic PostgreSQL credentials as a .env-style file
+        vault.hashicorp.com/agent-inject-secret-db-creds: "database/creds/app-role"
+        vault.hashicorp.com/agent-inject-template-db-creds: |
+          {{- with secret "database/creds/app-role" -}}
+          DB_USERNAME={{ .Data.username }}
+          DB_PASSWORD={{ .Data.password }}
+          {{- end }}
+
+        # Inject app config from KV v2
+        vault.hashicorp.com/agent-inject-secret-app-config: "secret/data/app/config"
+        vault.hashicorp.com/agent-inject-template-app-config: |
+          {{- with secret "secret/data/app/config" -}}
+          APP_ENV={{ .Data.data.app_env }}
+          LOG_LEVEL={{ .Data.data.log_level }}
+          {{- end }}
+
+        # Renew credentials before they expire
+        vault.hashicorp.com/agent-pre-populate-only: "false"
+
+    spec:
+      serviceAccountName: vault-demo-app
+
+      containers:
+        - name: app
+          image: python:3.12-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              pip install psycopg2-binary --quiet
+              python /app/server.py
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: app-code
+              mountPath: /app
+          # Reads credentials from /vault/secrets/db-creds at runtime
+          # Never uses environment variables for secrets
+          env:
+            - name: DB_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: app-config
+                  key: db_host
+            - name: DB_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: app-config
+                  key: db_port
+            - name: DB_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: app-config
+                  key: db_name
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+
+      volumes:
+        - name: app-code
+          configMap:
+            name: app-code
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: app
+data:
+  db_host: "REPLACE_WITH_RDS_HOST"
+  db_port: "5432"
+  db_name: "appdb"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-code
+  namespace: app
+data:
+  server.py: |
+    """
+    Demo app — reads dynamic DB credentials injected by Vault Agent,
+    connects to PostgreSQL, and serves a health endpoint.
+    """
+    import os
+    import time
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from pathlib import Path
+
+    import psycopg2
+
+    CREDS_FILE = Path("/vault/secrets/db-creds")
+
+    def load_creds():
+        creds = {}
+        for line in CREDS_FILE.read_text().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                creds[k.strip()] = v.strip()
+        return creds
+
+    def test_connection():
+        creds = load_creds()
+        conn = psycopg2.connect(
+            host=os.environ["DB_HOST"],
+            port=os.environ["DB_PORT"],
+            dbname=os.environ["DB_NAME"],
+            user=creds["DB_USERNAME"],
+            password=creds["DB_PASSWORD"],
+            connect_timeout=5,
+        )
+        conn.close()
+        return creds["DB_USERNAME"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                try:
+                    user = test_connection()
+                    body = f"OK — connected as {user}\n".encode()
+                    self.send_response(200)
+                except Exception as e:
+                    body = f"ERROR — {e}\n".encode()
+                    self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    print("Starting server on :8080")
+    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()

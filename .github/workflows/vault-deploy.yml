@@ -1,0 +1,70 @@
+name: Deploy Vault to EKS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "helm/**"
+      - "kubernetes/**"
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: "us-east-1"
+  CLUSTER_NAME: "vault-k8s"
+  VAULT_NAMESPACE: "vault"
+
+jobs:
+  deploy-vault:
+    name: Helm Deploy Vault
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+      - name: Add Vault Helm repo
+        run: |
+          helm repo add hashicorp https://helm.releases.hashicorp.com
+          helm repo update
+
+      - name: Create vault namespace
+        run: kubectl apply -f kubernetes/namespaces.yaml
+
+      - name: Substitute Helm values
+        run: |
+          VAULT_IRSA_ROLE_ARN=$(aws iam get-role --role-name ${{ env.CLUSTER_NAME }}-vault-irsa --query 'Role.Arn' --output text)
+          KMS_KEY_ID=$(aws kms describe-key --key-id alias/${{ env.CLUSTER_NAME }}-vault-unseal --query 'KeyMetadata.KeyId' --output text)
+
+          sed -e "s|\${VAULT_IRSA_ROLE_ARN}|${VAULT_IRSA_ROLE_ARN}|g" \
+              -e "s|\${AWS_REGION}|${{ env.AWS_REGION }}|g" \
+              -e "s|\${KMS_KEY_ID}|${KMS_KEY_ID}|g" \
+              helm/vault-values.yaml > /tmp/vault-values-rendered.yaml
+
+      - name: Helm upgrade/install Vault
+        run: |
+          helm upgrade --install vault hashicorp/vault \
+            --namespace ${{ env.VAULT_NAMESPACE }} \
+            --values /tmp/vault-values-rendered.yaml \
+            --wait \
+            --timeout 10m
+
+      - name: Wait for Vault pods
+        run: kubectl rollout status statefulset/vault -n ${{ env.VAULT_NAMESPACE }} --timeout=5m
+
+      - name: Deploy app namespace and demo-app
+        run: |
+          kubectl apply -f kubernetes/namespaces.yaml
+          kubectl apply -f kubernetes/demo-app/serviceaccount.yaml
+          kubectl apply -f kubernetes/demo-app/deployment.yaml
